@@ -45,21 +45,27 @@ public final class PumpkinBotHack extends Hack implements UpdateListener
 	
 	private static final int REVERSE_COOLDOWN = 20;
 	private static final int STUCK_TICKS = 40;
+	private static final int SEEK_DELAY = 60;
 	
 	private final EnumSetting<Mode> mode = new EnumSetting<>("Mode",
-		"\u00a7lPatrol\u00a7r: walk straight, break pumpkins around, turn"
-			+ " around when a non-pumpkin block is ahead.\n"
-			+ "\u00a7lPathfind\u00a7r: walk to the nearest pumpkin.",
+		"\u00a7lPatrol\u00a7r: sweep the field lane by lane (zigzag), break"
+			+ " pumpkins around, and walk to far pumpkins when nothing is"
+			+ " nearby.\n"
+			+ "\u00a7lPathfind\u00a7r: always walk to the nearest pumpkin.",
 		Mode.values(), Mode.PATROL);
 	
 	private final SliderSetting searchRange = new SliderSetting("Search range",
-		"Pathfind mode: how far to search for pumpkins.", 48, 4, 96, 1,
-		ValueDisplay.INTEGER);
+		"How far to search for pumpkins.", 48, 4, 96, 1, ValueDisplay.INTEGER);
 	
 	private final SliderSetting detectRange = new SliderSetting("Detect range",
 		"Patrol mode: how many blocks ahead to check for non-pumpkin"
 			+ " blocks before turning around.",
 		2, 1, 6, 1, ValueDisplay.INTEGER);
+	
+	private final SliderSetting laneWidth = new SliderSetting("Lane width",
+		"Patrol mode: how many blocks to move sideways at the end of"
+			+ " each lane.",
+		6, 1, 16, 1, ValueDisplay.INTEGER);
 	
 	private final CheckboxSetting autoWalk =
 		new CheckboxSetting("Auto walk", true);
@@ -78,7 +84,7 @@ public final class PumpkinBotHack extends Hack implements UpdateListener
 	
 	private final Set<BlockPos> ignoredTargets = new HashSet<>();
 	
-	// Pathfind mode
+	// Pathfinding (Pathfind mode + Patrol seek)
 	private BlockPos target;
 	private PumpkinPathFinder pathFinder;
 	private PathProcessor processor;
@@ -87,9 +93,14 @@ public final class PumpkinBotHack extends Hack implements UpdateListener
 	private int repathCount;
 	
 	// Patrol mode
+	private PatrolState patrolState = PatrolState.WALK;
 	private Direction patrolDir;
+	private Direction sideDir;
+	private Direction nextDir;
+	private Vec3 shiftStart;
 	private int reverseCooldown;
 	private int stuckTicks;
+	private int idleTicks;
 	private Vec3 lastPos;
 	
 	private BlockPos currentBreak;
@@ -105,6 +116,7 @@ public final class PumpkinBotHack extends Hack implements UpdateListener
 		addSetting(breakRange);
 		addSetting(avoidFences);
 		addSetting(detectRange);
+		addSetting(laneWidth);
 		addSetting(searchRange);
 	}
 	
@@ -113,10 +125,7 @@ public final class PumpkinBotHack extends Hack implements UpdateListener
 	{
 		ignoredTargets.clear();
 		searchTimer = 0;
-		patrolDir = null;
-		reverseCooldown = 0;
-		stuckTicks = 0;
-		lastPos = null;
+		resetPatrol();
 		EVENTS.add(UpdateListener.class, this);
 	}
 	
@@ -126,7 +135,7 @@ public final class PumpkinBotHack extends Hack implements UpdateListener
 		EVENTS.remove(UpdateListener.class, this);
 		stopBreaking();
 		resetPath();
-		patrolDir = null;
+		resetPatrol();
 		ignoredTargets.clear();
 	}
 	
@@ -152,17 +161,16 @@ public final class PumpkinBotHack extends Hack implements UpdateListener
 		if(!autoWalk.isChecked())
 		{
 			resetPath();
-			patrolDir = null;
+			resetPatrol();
 			return;
 		}
 		
 		if(mode.getSelected() == Mode.PATROL)
-		{
-			clearPath();
 			patrol();
-		}else
+		else
 		{
-			patrolDir = null;
+			if(patrolDir != null)
+				resetPatrol();
 			pathfind();
 		}
 	}
@@ -172,22 +180,108 @@ public final class PumpkinBotHack extends Hack implements UpdateListener
 	private void patrol()
 	{
 		if(patrolDir == null)
+		{
 			patrolDir = MC.player.getDirection();
+			sideDir = patrolDir.getClockWise();
+			patrolState = PatrolState.WALK;
+		}
 		
 		if(reverseCooldown > 0)
 			reverseCooldown--;
 		
-		// Non-pumpkin block ahead (or stuck) -> turn around.
-		if(reverseCooldown == 0
-			&& (isObstacleAhead() || stuckTicks >= STUCK_TICKS))
+		switch(patrolState)
 		{
-			patrolDir = patrolDir.getOpposite();
-			reverseCooldown = REVERSE_COOLDOWN;
-			stuckTicks = 0;
+			case WALK -> patrolWalk();
+			case SHIFT -> patrolShift();
+			case SEEK -> patrolSeek();
+		}
+	}
+	
+	// Walk along the current lane.
+	private void patrolWalk()
+	{
+		// Nothing broken for a while -> go to the nearest far pumpkin.
+		if(currentBreak != null)
+			idleTicks = 0;
+		else if(++idleTicks >= SEEK_DELAY)
+		{
+			idleTicks = 0;
+			target = findNearestPumpkin();
+			if(target != null)
+			{
+				releaseControls();
+				patrolState = PatrolState.SEEK;
+				return;
+			}
 		}
 		
-		// Keep walking while breaking pumpkins around.
-		MC.player.setYRot(patrolDir.toYRot());
+		// End of lane -> shift sideways, then turn around.
+		if(reverseCooldown == 0
+			&& (isObstacleAhead(patrolDir) || stuckTicks >= STUCK_TICKS))
+		{
+			nextDir = patrolDir.getOpposite();
+			shiftStart = MC.player.position();
+			patrolState = PatrolState.SHIFT;
+			stuckTicks = 0;
+			lastPos = null;
+			return;
+		}
+		
+		walk(patrolDir);
+	}
+	
+	// Move sideways to the next lane.
+	private void patrolShift()
+	{
+		Vec3 pos = MC.player.position();
+		double moved = (pos.x - shiftStart.x) * sideDir.getStepX()
+			+ (pos.z - shiftStart.z) * sideDir.getStepZ();
+		
+		// Edge of the field -> sweep back the other way next time.
+		if(isObstacleAhead(sideDir) || stuckTicks >= STUCK_TICKS)
+		{
+			sideDir = sideDir.getOpposite();
+			finishShift();
+			return;
+		}
+		
+		if(moved >= laneWidth.getValue())
+		{
+			finishShift();
+			return;
+		}
+		
+		walk(sideDir);
+	}
+	
+	private void finishShift()
+	{
+		patrolDir = nextDir;
+		patrolState = PatrolState.WALK;
+		reverseCooldown = REVERSE_COOLDOWN;
+		stuckTicks = 0;
+		lastPos = null;
+	}
+	
+	// Pathfind to a far pumpkin, then go back to patrolling.
+	private void patrolSeek()
+	{
+		if(target == null)
+		{
+			releaseControls();
+			patrolState = PatrolState.WALK;
+			idleTicks = 0;
+			stuckTicks = 0;
+			lastPos = null;
+			return;
+		}
+		
+		pathfind();
+	}
+	
+	private void walk(Direction dir)
+	{
+		MC.player.setYRot(dir.toYRot());
 		MC.options.keyUp.setDown(true);
 		controlsLocked = true;
 		
@@ -199,14 +293,14 @@ public final class PumpkinBotHack extends Hack implements UpdateListener
 		lastPos = pos;
 	}
 	
-	private boolean isObstacleAhead()
+	private boolean isObstacleAhead(Direction dir)
 	{
 		BlockPos feet = BlockPos.containing(MC.player.position());
 		int range = detectRange.getValueI();
 		
 		for(int i = 1; i <= range; i++)
 		{
-			BlockPos pos = feet.relative(patrolDir, i);
+			BlockPos pos = feet.relative(dir, i);
 			if(isObstacle(pos) || isObstacle(pos.above()))
 				return true;
 		}
@@ -225,7 +319,20 @@ public final class PumpkinBotHack extends Hack implements UpdateListener
 		return !state.getCollisionShape(MC.level, pos).isEmpty();
 	}
 	
-	// ---------- Pathfind mode ----------
+	private void resetPatrol()
+	{
+		patrolState = PatrolState.WALK;
+		patrolDir = null;
+		sideDir = null;
+		nextDir = null;
+		shiftStart = null;
+		reverseCooldown = 0;
+		stuckTicks = 0;
+		idleTicks = 0;
+		lastPos = null;
+	}
+	
+	// ---------- Pathfinding ----------
 	
 	private void pathfind()
 	{
@@ -474,7 +581,6 @@ public final class PumpkinBotHack extends Hack implements UpdateListener
 		controlsLocked = false;
 	}
 	
-	// Clears pathfinding state without touching controls.
 	private void clearPath()
 	{
 		target = null;
@@ -488,6 +594,13 @@ public final class PumpkinBotHack extends Hack implements UpdateListener
 	{
 		releaseControls();
 		clearPath();
+	}
+	
+	private enum PatrolState
+	{
+		WALK,
+		SHIFT,
+		SEEK;
 	}
 	
 	private enum Mode
