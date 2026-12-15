@@ -107,6 +107,7 @@ public final class HackList implements UpdateListener
 	public final ForceOpHack forceOpHack = new ForceOpHack();
 	public final AutoPumpkinHack autoPumpkinHack =
     new AutoPumpkinHack();
+	public final MelonBotHack melonBotHack = new MelonBotHack();
 	public final FreecamHack freecamHack = new FreecamHack();
 	public final FullbrightHack fullbrightHack = new FullbrightHack();
 	public final GlideHack glideHack = new GlideHack();
