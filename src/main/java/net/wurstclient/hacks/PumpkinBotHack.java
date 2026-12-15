@@ -1,3 +1,9 @@
+/*
+ * Copyright (c) 2014-2026 Wurst-Imperium and contributors.
+ *
+ * This source code is subject to the terms of the GNU General
+ * Public License, version 3.
+ */
 
 package net.wurstclient.hacks;
 
@@ -10,6 +16,7 @@ import net.minecraft.core.Direction;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
@@ -21,6 +28,7 @@ import net.wurstclient.ai.PathProcessor;
 import net.wurstclient.events.UpdateListener;
 import net.wurstclient.hack.Hack;
 import net.wurstclient.settings.CheckboxSetting;
+import net.wurstclient.settings.EnumSetting;
 import net.wurstclient.settings.SliderSetting;
 import net.wurstclient.settings.SliderSetting.ValueDisplay;
 import net.wurstclient.util.BlockUtils;
@@ -35,11 +43,26 @@ public final class PumpkinBotHack extends Hack implements UpdateListener
 	private static final int MAX_REPATHS = 3;
 	private static final double EYE_HEIGHT = 1.62;
 	
-	private final SliderSetting searchRange = new SliderSetting("Search range",
-		"How far to search for pumpkins.", 48, 4, 96, 1, ValueDisplay.INTEGER);
+	private static final int REVERSE_COOLDOWN = 20;
+	private static final int STUCK_TICKS = 40;
 	
-	private final CheckboxSetting autoWalk = new CheckboxSetting("Auto walk",
-		"Automatically walk to the nearest pumpkin.", true);
+	private final EnumSetting<Mode> mode = new EnumSetting<>("Mode",
+		"\u00a7lPatrol\u00a7r: walk straight, break pumpkins around, turn"
+			+ " around when a non-pumpkin block is ahead.\n"
+			+ "\u00a7lPathfind\u00a7r: walk to the nearest pumpkin.",
+		Mode.values(), Mode.PATROL);
+	
+	private final SliderSetting searchRange = new SliderSetting("Search range",
+		"Pathfind mode: how far to search for pumpkins.", 48, 4, 96, 1,
+		ValueDisplay.INTEGER);
+	
+	private final SliderSetting detectRange = new SliderSetting("Detect range",
+		"Patrol mode: how many blocks ahead to check for non-pumpkin"
+			+ " blocks before turning around.",
+		2, 1, 6, 1, ValueDisplay.INTEGER);
+	
+	private final CheckboxSetting autoWalk =
+		new CheckboxSetting("Auto walk", true);
 	
 	private final CheckboxSetting autoBreak = new CheckboxSetting("Auto break",
 		"Break pumpkins in reach without turning the camera.", true);
@@ -50,30 +73,39 @@ public final class PumpkinBotHack extends Hack implements UpdateListener
 	private final CheckboxSetting avoidFences = new CheckboxSetting(
 		"Avoid fences",
 		"Only break from a side that is not blocked by fences, walls or"
-			+ " other blocks. Walks around to another side if needed.",
+			+ " other blocks.",
 		true);
 	
 	private final Set<BlockPos> ignoredTargets = new HashSet<>();
 	
+	// Pathfind mode
 	private BlockPos target;
 	private PumpkinPathFinder pathFinder;
 	private PathProcessor processor;
-	
-	private BlockPos currentBreak;
 	private long targetWaitStartTime;
 	private int searchTimer;
 	private int repathCount;
+	
+	// Patrol mode
+	private Direction patrolDir;
+	private int reverseCooldown;
+	private int stuckTicks;
+	private Vec3 lastPos;
+	
+	private BlockPos currentBreak;
 	private boolean controlsLocked;
 	
 	public PumpkinBotHack()
 	{
 		super("PumpkinBot");
 		setCategory(Category.BLOCKS);
-		addSetting(searchRange);
+		addSetting(mode);
 		addSetting(autoWalk);
 		addSetting(autoBreak);
 		addSetting(breakRange);
 		addSetting(avoidFences);
+		addSetting(detectRange);
+		addSetting(searchRange);
 	}
 	
 	@Override
@@ -81,6 +113,10 @@ public final class PumpkinBotHack extends Hack implements UpdateListener
 	{
 		ignoredTargets.clear();
 		searchTimer = 0;
+		patrolDir = null;
+		reverseCooldown = 0;
+		stuckTicks = 0;
+		lastPos = null;
 		EVENTS.add(UpdateListener.class, this);
 	}
 	
@@ -90,6 +126,7 @@ public final class PumpkinBotHack extends Hack implements UpdateListener
 		EVENTS.remove(UpdateListener.class, this);
 		stopBreaking();
 		resetPath();
+		patrolDir = null;
 		ignoredTargets.clear();
 	}
 	
@@ -103,7 +140,7 @@ public final class PumpkinBotHack extends Hack implements UpdateListener
 		
 		if(target != null && !isPumpkin(target))
 		{
-			resetPath();
+			clearPath();
 			searchTimer = 0;
 		}
 		
@@ -114,11 +151,84 @@ public final class PumpkinBotHack extends Hack implements UpdateListener
 		
 		if(!autoWalk.isChecked())
 		{
-			if(target != null || controlsLocked)
-				resetPath();
+			resetPath();
+			patrolDir = null;
 			return;
 		}
 		
+		if(mode.getSelected() == Mode.PATROL)
+		{
+			clearPath();
+			patrol();
+		}else
+		{
+			patrolDir = null;
+			pathfind();
+		}
+	}
+	
+	// ---------- Patrol mode ----------
+	
+	private void patrol()
+	{
+		if(patrolDir == null)
+			patrolDir = MC.player.getDirection();
+		
+		if(reverseCooldown > 0)
+			reverseCooldown--;
+		
+		// Non-pumpkin block ahead (or stuck) -> turn around.
+		if(reverseCooldown == 0
+			&& (isObstacleAhead() || stuckTicks >= STUCK_TICKS))
+		{
+			patrolDir = patrolDir.getOpposite();
+			reverseCooldown = REVERSE_COOLDOWN;
+			stuckTicks = 0;
+		}
+		
+		// Keep walking while breaking pumpkins around.
+		MC.player.setYRot(patrolDir.toYRot());
+		MC.options.keyUp.setDown(true);
+		controlsLocked = true;
+		
+		Vec3 pos = MC.player.position();
+		if(lastPos != null && pos.distanceToSqr(lastPos) < 1e-4)
+			stuckTicks++;
+		else
+			stuckTicks = 0;
+		lastPos = pos;
+	}
+	
+	private boolean isObstacleAhead()
+	{
+		BlockPos feet = BlockPos.containing(MC.player.position());
+		int range = detectRange.getValueI();
+		
+		for(int i = 1; i <= range; i++)
+		{
+			BlockPos pos = feet.relative(patrolDir, i);
+			if(isObstacle(pos) || isObstacle(pos.above()))
+				return true;
+		}
+		
+		return false;
+	}
+	
+	// Solid, non-pumpkin block (fence, wall, stone...). Stems, grass,
+	// flowers and air are not obstacles.
+	private boolean isObstacle(BlockPos pos)
+	{
+		if(isPumpkin(pos))
+			return false;
+		
+		BlockState state = MC.level.getBlockState(pos);
+		return !state.getCollisionShape(MC.level, pos).isEmpty();
+	}
+	
+	// ---------- Pathfind mode ----------
+	
+	private void pathfind()
+	{
 		if(target == null)
 		{
 			if(searchTimer > 0)
@@ -131,11 +241,11 @@ public final class PumpkinBotHack extends Hack implements UpdateListener
 			if(target == null)
 			{
 				searchTimer = SEARCH_COOLDOWN;
+				releaseControls();
 				return;
 			}
 		}
 		
-		// Breakable from here (in reach AND not blocked by a fence).
 		if(canBreakFromHere(target))
 		{
 			releaseControls();
@@ -153,7 +263,6 @@ public final class PumpkinBotHack extends Hack implements UpdateListener
 		
 		targetWaitStartTime = 0;
 		
-		// Blocked by a fence or out of reach -> walk to another side.
 		if(pathFinder == null)
 		{
 			if(repathCount++ >= MAX_REPATHS)
@@ -279,10 +388,6 @@ public final class PumpkinBotHack extends Hack implements UpdateListener
 			breakRange.getValue()) != null;
 	}
 	
-	/**
-	 * Returns the closest face of the block that faces the eyes, is in
-	 * range and (if enabled) is not hidden behind a fence/other block.
-	 */
 	private BreakFace getClearFace(Vec3 eyes, BlockPos pos, double range)
 	{
 		Vec3 center = Vec3.atCenterOf(pos);
@@ -296,7 +401,6 @@ public final class PumpkinBotHack extends Hack implements UpdateListener
 			Vec3 hit = center.add(dir.getStepX() * 0.5, dir.getStepY() * 0.5,
 				dir.getStepZ() * 0.5);
 			
-			// Face must point toward the player.
 			Vec3 toEyes = eyes.subtract(hit);
 			if(toEyes.x * dir.getStepX() + toEyes.y * dir.getStepY()
 				+ toEyes.z * dir.getStepZ() <= 0)
@@ -316,7 +420,6 @@ public final class PumpkinBotHack extends Hack implements UpdateListener
 		return best;
 	}
 	
-	// False if a fence (or any other collidable block) is in the way.
 	private boolean hasClearPath(Vec3 from, Vec3 to, BlockPos pos)
 	{
 		BlockHitResult result = MC.level.clip(new ClipContext(from, to,
@@ -326,7 +429,7 @@ public final class PumpkinBotHack extends Hack implements UpdateListener
 			|| result.getBlockPos().equals(pos);
 	}
 	
-	// ---------- Searching / pathing ----------
+	// ---------- Helpers ----------
 	
 	private BlockPos findNearestPumpkin()
 	{
@@ -371,14 +474,39 @@ public final class PumpkinBotHack extends Hack implements UpdateListener
 		controlsLocked = false;
 	}
 	
-	private void resetPath()
+	// Clears pathfinding state without touching controls.
+	private void clearPath()
 	{
-		releaseControls();
 		target = null;
 		pathFinder = null;
 		processor = null;
 		targetWaitStartTime = 0;
 		repathCount = 0;
+	}
+	
+	private void resetPath()
+	{
+		releaseControls();
+		clearPath();
+	}
+	
+	private enum Mode
+	{
+		PATROL("Patrol"),
+		PATHFIND("Pathfind");
+		
+		private final String name;
+		
+		private Mode(String name)
+		{
+			this.name = name;
+		}
+		
+		@Override
+		public String toString()
+		{
+			return name;
+		}
 	}
 	
 	private class PumpkinPathFinder extends PathFinder
@@ -391,7 +519,6 @@ public final class PumpkinBotHack extends Hack implements UpdateListener
 			this.pumpkin = pumpkin;
 		}
 		
-		// Done at a spot where a face is in reach and not behind a fence.
 		@Override
 		protected boolean checkDone()
 		{
