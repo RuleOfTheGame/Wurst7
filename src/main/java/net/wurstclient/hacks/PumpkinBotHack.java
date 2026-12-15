@@ -6,7 +6,12 @@ import java.util.HashSet;
 import java.util.Set;
 
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 
 import net.wurstclient.Category;
@@ -18,7 +23,6 @@ import net.wurstclient.hack.Hack;
 import net.wurstclient.settings.CheckboxSetting;
 import net.wurstclient.settings.SliderSetting;
 import net.wurstclient.settings.SliderSetting.ValueDisplay;
-import net.wurstclient.util.BlockBreaker;
 import net.wurstclient.util.BlockUtils;
 import net.wurstclient.util.RotationUtils;
 
@@ -28,6 +32,8 @@ public final class PumpkinBotHack extends Hack implements UpdateListener
 	private static final long TARGET_TIMEOUT = 5000;
 	private static final int SEARCH_COOLDOWN = 20;
 	private static final int MAX_VERTICAL_RANGE = 8;
+	private static final int MAX_REPATHS = 3;
+	private static final double EYE_HEIGHT = 1.62;
 	
 	private final SliderSetting searchRange = new SliderSetting("Search range",
 		"How far to search for pumpkins.", 48, 4, 96, 1, ValueDisplay.INTEGER);
@@ -41,6 +47,12 @@ public final class PumpkinBotHack extends Hack implements UpdateListener
 	private final SliderSetting breakRange = new SliderSetting("Break range",
 		4.5, 1, 6, 0.05, ValueDisplay.DECIMAL);
 	
+	private final CheckboxSetting avoidFences = new CheckboxSetting(
+		"Avoid fences",
+		"Only break from a side that is not blocked by fences, walls or"
+			+ " other blocks. Walks around to another side if needed.",
+		true);
+	
 	private final Set<BlockPos> ignoredTargets = new HashSet<>();
 	
 	private BlockPos target;
@@ -50,6 +62,7 @@ public final class PumpkinBotHack extends Hack implements UpdateListener
 	private BlockPos currentBreak;
 	private long targetWaitStartTime;
 	private int searchTimer;
+	private int repathCount;
 	private boolean controlsLocked;
 	
 	public PumpkinBotHack()
@@ -60,6 +73,7 @@ public final class PumpkinBotHack extends Hack implements UpdateListener
 		addSetting(autoWalk);
 		addSetting(autoBreak);
 		addSetting(breakRange);
+		addSetting(avoidFences);
 	}
 	
 	@Override
@@ -87,14 +101,12 @@ public final class PumpkinBotHack extends Hack implements UpdateListener
 		
 		ignoredTargets.removeIf(pos -> !isPumpkin(pos));
 		
-		// Target is gone -> search again right away.
 		if(target != null && !isPumpkin(target))
 		{
 			resetPath();
 			searchTimer = 0;
 		}
 		
-		// Silently break pumpkins in reach (no camera rotation).
 		if(autoBreak.isChecked())
 			breakNearbyPumpkin();
 		else
@@ -107,7 +119,6 @@ public final class PumpkinBotHack extends Hack implements UpdateListener
 			return;
 		}
 		
-		// Find a target, throttled.
 		if(target == null)
 		{
 			if(searchTimer > 0)
@@ -124,8 +135,8 @@ public final class PumpkinBotHack extends Hack implements UpdateListener
 			}
 		}
 		
-		// Target in reach: stop walking and wait for it to break.
-		if(isInReach(target))
+		// Breakable from here (in reach AND not blocked by a fence).
+		if(canBreakFromHere(target))
 		{
 			releaseControls();
 			pathFinder = null;
@@ -134,7 +145,6 @@ public final class PumpkinBotHack extends Hack implements UpdateListener
 			if(targetWaitStartTime == 0)
 				targetWaitStartTime = System.currentTimeMillis();
 			
-			// Can't break it (protected area, etc.) -> skip it.
 			if(System.currentTimeMillis() - targetWaitStartTime >= TARGET_TIMEOUT)
 				ignoreTarget();
 			
@@ -143,8 +153,15 @@ public final class PumpkinBotHack extends Hack implements UpdateListener
 		
 		targetWaitStartTime = 0;
 		
+		// Blocked by a fence or out of reach -> walk to another side.
 		if(pathFinder == null)
 		{
+			if(repathCount++ >= MAX_REPATHS)
+			{
+				ignoreTarget();
+				return;
+			}
+			
 			pathFinder = new PumpkinPathFinder(target);
 			processor = null;
 		}
@@ -191,42 +208,60 @@ public final class PumpkinBotHack extends Hack implements UpdateListener
 		}
 	}
 	
+	// ---------- Breaking ----------
+	
+	private record BreakFace(Vec3 hitVec, Direction side)
+	{}
+	
 	private void breakNearbyPumpkin()
 	{
-		BlockPos pos;
+		Vec3 eyes = RotationUtils.getEyesPos();
+		double range = breakRange.getValue();
 		
-		if(target != null && isInReach(target))
-			pos = target;
-		else
+		BlockPos pos = null;
+		BreakFace face = null;
+		
+		if(target != null)
+		{
+			face = getClearFace(eyes, target, range);
+			if(face != null)
+				pos = target;
+		}
+		
+		if(pos == null)
 		{
 			BlockPos playerPos = BlockPos.containing(MC.player.position());
-			int r = (int)Math.ceil(breakRange.getValue()) + 1;
-			Vec3 eyes = RotationUtils.getEyesPos();
+			int r = (int)Math.ceil(range) + 1;
 			
 			pos = BlockUtils
 				.getAllInBoxStream(playerPos.offset(-r, -r, -r),
 					playerPos.offset(r, r, r))
 				.filter(this::isPumpkin)
 				.filter(p -> !ignoredTargets.contains(p))
-				.filter(this::isInReach)
+				.filter(p -> getClearFace(eyes, p, range) != null)
 				.min(Comparator.comparingDouble(p -> p.distToCenterSqr(eyes)))
 				.map(BlockPos::immutable).orElse(null);
+			
+			if(pos != null)
+				face = getClearFace(eyes, pos, range);
 		}
 		
-		if(pos == null)
+		if(pos == null || face == null)
 		{
 			stopBreaking();
 			return;
 		}
 		
-		// Switching block -> cancel old progress.
 		if(currentBreak != null && !currentBreak.equals(pos))
 			MC.gameMode.stopDestroyBlock();
 		
 		currentBreak = pos;
 		
-		// Rotation is sent to the server only; camera does not move.
-		BlockBreaker.breakOneBlock(pos);
+		// Server-side rotation only, camera stays still.
+		WURST.getRotationFaker().faceVectorPacket(face.hitVec());
+		
+		if(MC.gameMode.continueDestroyBlock(pos, face.side()))
+			MC.player.swing(InteractionHand.MAIN_HAND);
 	}
 	
 	private void stopBreaking()
@@ -238,12 +273,60 @@ public final class PumpkinBotHack extends Hack implements UpdateListener
 		currentBreak = null;
 	}
 	
-	private boolean isInReach(BlockPos pos)
+	private boolean canBreakFromHere(BlockPos pos)
 	{
-		double range = breakRange.getValue();
-		return RotationUtils.getEyesPos()
-			.distanceToSqr(Vec3.atCenterOf(pos)) <= range * range;
+		return getClearFace(RotationUtils.getEyesPos(), pos,
+			breakRange.getValue()) != null;
 	}
+	
+	/**
+	 * Returns the closest face of the block that faces the eyes, is in
+	 * range and (if enabled) is not hidden behind a fence/other block.
+	 */
+	private BreakFace getClearFace(Vec3 eyes, BlockPos pos, double range)
+	{
+		Vec3 center = Vec3.atCenterOf(pos);
+		double rangeSq = range * range;
+		
+		BreakFace best = null;
+		double bestDist = Double.MAX_VALUE;
+		
+		for(Direction dir : Direction.values())
+		{
+			Vec3 hit = center.add(dir.getStepX() * 0.5, dir.getStepY() * 0.5,
+				dir.getStepZ() * 0.5);
+			
+			// Face must point toward the player.
+			Vec3 toEyes = eyes.subtract(hit);
+			if(toEyes.x * dir.getStepX() + toEyes.y * dir.getStepY()
+				+ toEyes.z * dir.getStepZ() <= 0)
+				continue;
+			
+			double dist = eyes.distanceToSqr(hit);
+			if(dist > rangeSq || dist >= bestDist)
+				continue;
+			
+			if(avoidFences.isChecked() && !hasClearPath(eyes, hit, pos))
+				continue;
+			
+			best = new BreakFace(hit, dir);
+			bestDist = dist;
+		}
+		
+		return best;
+	}
+	
+	// False if a fence (or any other collidable block) is in the way.
+	private boolean hasClearPath(Vec3 from, Vec3 to, BlockPos pos)
+	{
+		BlockHitResult result = MC.level.clip(new ClipContext(from, to,
+			ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, MC.player));
+		
+		return result.getType() == HitResult.Type.MISS
+			|| result.getBlockPos().equals(pos);
+	}
+	
+	// ---------- Searching / pathing ----------
 	
 	private BlockPos findNearestPumpkin()
 	{
@@ -295,6 +378,7 @@ public final class PumpkinBotHack extends Hack implements UpdateListener
 		pathFinder = null;
 		processor = null;
 		targetWaitStartTime = 0;
+		repathCount = 0;
 	}
 	
 	private class PumpkinPathFinder extends PathFinder
@@ -307,14 +391,18 @@ public final class PumpkinBotHack extends Hack implements UpdateListener
 			this.pumpkin = pumpkin;
 		}
 		
-		// Done once the pumpkin is within break range from this node.
+		// Done at a spot where a face is in reach and not behind a fence.
 		@Override
 		protected boolean checkDone()
 		{
+			Vec3 eyes = Vec3.atBottomCenterOf(current).add(0, EYE_HEIGHT, 0);
 			double range = breakRange.getValue() - 0.5;
-			Vec3 eyes = Vec3.atBottomCenterOf(current).add(0, 1.62, 0);
-			return done =
-				eyes.distanceToSqr(Vec3.atCenterOf(pumpkin)) <= range * range;
+			
+			if(eyes.distanceToSqr(Vec3.atCenterOf(pumpkin)) > (range + 1)
+				* (range + 1))
+				return done = false;
+			
+			return done = getClearFace(eyes, pumpkin, range) != null;
 		}
 	}
 }
