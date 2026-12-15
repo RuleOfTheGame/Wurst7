@@ -1,4 +1,4 @@
-	/*
+/*
  * Copyright (c) 2014-$YEAR Wurst-Imperium and contributors.
  *
  * This source code is subject to the terms of the GNU General Public
@@ -45,7 +45,9 @@ public final class PumpkinBotHack extends Hack implements UpdateListener
 	private static final double EYE_HEIGHT = 1.62;
 	
 	private static final int REVERSE_COOLDOWN = 20;
-	private static final int STUCK_TICKS = 40;
+	private static final int STUCK_TICKS = 30;
+	private static final int PATROL_PROGRESS_INTERVAL = 10;
+	private static final double MIN_PATROL_PROGRESS_SQ = 0.0225;
 	
 	private final EnumSetting<Mode> mode = new EnumSetting<>("Mode",
 		"\u00a7lPatrol\u00a7r: walk straight, break pumpkins around, turn"
@@ -91,7 +93,8 @@ public final class PumpkinBotHack extends Hack implements UpdateListener
 	private Direction patrolDir;
 	private int reverseCooldown;
 	private int stuckTicks;
-	private Vec3 lastPos;
+	private int patrolProgressTicks;
+	private Vec3 patrolCheckpoint;
 	
 	private BlockPos currentBreak;
 	private boolean controlsLocked;
@@ -117,7 +120,8 @@ public final class PumpkinBotHack extends Hack implements UpdateListener
 		patrolDir = null;
 		reverseCooldown = 0;
 		stuckTicks = 0;
-		lastPos = null;
+		patrolProgressTicks = 0;
+		patrolCheckpoint = null;
 		EVENTS.add(UpdateListener.class, this);
 	}
 	
@@ -204,27 +208,48 @@ public final class PumpkinBotHack extends Hack implements UpdateListener
 		
 		if(reverseCooldown > 0)
 			reverseCooldown--;
-		
-		// Non-pumpkin block ahead (or stuck) -> turn around.
+
+		// Measure actual horizontal progress over a short interval. This also
+		// detects being pushed against fences where the player position jitters
+		// slightly instead of staying perfectly still.
+		Vec3 pos = MC.player.position();
+		if(patrolCheckpoint == null)
+		{
+			patrolCheckpoint = pos;
+			patrolProgressTicks = 0;
+		}
+
+		patrolProgressTicks++;
+		if(patrolProgressTicks >= PATROL_PROGRESS_INTERVAL)
+		{
+			double dx = pos.x - patrolCheckpoint.x;
+			double dz = pos.z - patrolCheckpoint.z;
+			double horizontalProgressSq = dx * dx + dz * dz;
+
+			if(horizontalProgressSq < MIN_PATROL_PROGRESS_SQ)
+				stuckTicks += PATROL_PROGRESS_INTERVAL;
+			else
+				stuckTicks = 0;
+
+			patrolCheckpoint = pos;
+			patrolProgressTicks = 0;
+		}
+
+		// Obstacle ahead or no meaningful progress -> turn around.
 		if(reverseCooldown == 0
 			&& (isObstacleAhead() || stuckTicks >= STUCK_TICKS))
 		{
 			patrolDir = patrolDir.getOpposite();
 			reverseCooldown = REVERSE_COOLDOWN;
 			stuckTicks = 0;
+			patrolProgressTicks = 0;
+			patrolCheckpoint = pos;
 		}
-		
+
 		// Keep walking while breaking pumpkins around.
 		MC.player.setYRot(patrolDir.toYRot());
 		MC.options.keyUp.setDown(true);
 		controlsLocked = true;
-		
-		Vec3 pos = MC.player.position();
-		if(lastPos != null && pos.distanceToSqr(lastPos) < 1e-4)
-			stuckTicks++;
-		else
-			stuckTicks = 0;
-		lastPos = pos;
 	}
 	
 	private boolean isObstacleAhead()
