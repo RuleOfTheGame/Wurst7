@@ -166,10 +166,10 @@ public final class PumpkinFinderHack extends Hack
             targetWaitStartTime = 0;
         }
 
-        // Stop moving when a reachable position is found.
+        // Keep movement locked while waiting for the target to be broken.
         if(canReachTarget(target))
         {
-            releaseControls();
+            lockControls();
 
             pathFinder = null;
             processor = null;
@@ -241,7 +241,8 @@ public final class PumpkinFinderHack extends Hack
 
         if(processor.isDone())
         {
-            releaseControls();
+            // Keep movement locked after reaching the target.
+            lockControls();
 
             pathFinder = null;
             processor = null;
